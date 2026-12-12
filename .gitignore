@@ -1,0 +1,35 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Android / Gradle / NDK build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/
+android/.idea/
+android/.cxx/
+android/*.iml
+*.apk
+*.aab
+*.ap_
+*.dex
+*.so
+*.keystore
+*.jks
+
+# Local user configs & runtime backups
+config.toml
+sysproxy_backup.json
+learned_domains.json
+
+# IDE / OS junk
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.log
+*.tmp

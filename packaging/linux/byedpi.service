@@ -1,0 +1,14 @@
+[Unit]
+Description=ByeDPI Rust — RFC-Safe DPI Bypass Proxy & DoH
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/byedpi --system-proxy
+ExecStopPost=%h/.local/bin/byedpi --restore-proxy
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

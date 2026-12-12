@@ -1,0 +1,59 @@
+# ByeDPI Rust — Örnek Yapılandırma Dosyası
+# Kullanım: byedpi --config config.toml --system-proxy
+
+# Yerel birleşik SOCKS5 + HTTP(S) proxy adresi
+listen_addr = "127.0.0.1:1080"
+
+# Opsiyonel: Yerel UDP DNS sunucusu (DoH üzerinden çözer; kullanmak için yorumu kaldırın)
+# dns_listen_addr = "127.0.0.1:5353"
+
+# Türkiye ISS profilleri:
+# "auto" | "turk-telekom" | "superonline" | "turknet" | "kablonet" | "vodafone" | "safe"
+profile = "auto"
+
+# Çalışma modu:
+# "smart-auto"   -> Normal sitelere hiç dokunmaz (CSS bozulmaz), engelli/RST yiyenleri otomatik kurtarır
+# "always-desync"-> Tüm HTTPS trafiğinde güvenli TLS/TCP bölme uygular
+# "list-only"    -> Sadece force_bypass_domains listesindeki sitelerde aktif olur
+mode = "smart-auto"
+
+# Şifreli DNS sağlayıcısı (ISP DNS zehirlenmesini engeller):
+# "cloudflare" | "quad9" | "google" | "ad-guard" | "system"
+doh_provider = "cloudflare"
+
+# Tarayıcıların QUIC (UDP/443) üzerinde takılmasını önleyip temiz TCP/TLS'e düşürmek için
+block_quic = true
+
+# SmartAuto ilk paket kontrol zaman aşımı (ms)
+probe_timeout_ms = 1800
+connect_timeout_ms = 5000
+
+# Öğrenilen domain stratejisinin bellekte tutulma süresi (saniye)
+domain_cache_ttl_secs = 3600
+
+# El sıkışma sonrası sıfır-yük akış tampon boyutu (64 KB)
+relay_buffer_size = 65536
+
+# İlk girişte beklemeden doğrudan bypass uygulanacak bilinen engelli domainler
+force_bypass_domains = [
+    "discord.com",
+    "discord.gg",
+    "discordapp.com",
+    "discordapp.net",
+    "discord.media",
+    "roblox.com",
+    "rbxcdn.com",
+    "wattpad.com",
+    "pastebin.com",
+    "imgur.com",
+]
+
+# Hiçbir zaman dokunulmayacak (daima direkt) domainler
+exempt_domains = [
+    "localhost",
+    "local",
+    "lan",
+    "turkiye.gov.tr",
+    "edevlet.gov.tr",
+    "gov.tr",
+]

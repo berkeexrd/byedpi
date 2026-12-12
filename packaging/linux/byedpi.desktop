@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ByeDPI Rust
+Comment=Hızlı, RFC-uyumlu, CSS bozmayan DPI Bypass & DoH
+Exec=byedpi-gui
+Terminal=false
+Categories=Network;Utility;
+StartupNotify=true
