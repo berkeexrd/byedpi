@@ -1,17 +1,26 @@
-//! C ABI and Android JNI bridge for `byedpi-core` (supports BOTH SOCKS5/HTTP proxy mode
-//! and full rootless Android `VpnService` TUN mode via `startVpn(tunFd, configJson)`).
+//! C ABI, Android JNI, and iOS `NEPacketTunnelProvider` packet-bridge for `byedpi-core`.
 
 use byedpi_core::config::Config;
 use byedpi_core::diagnostic::run_diagnostics;
 use byedpi_core::{start_engine, EngineHandle};
 use std::ffi::{CStr, CString};
-use std::os::raw::{c_char, c_int};
+use std::os::raw::{c_char, c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 use tokio::runtime::Runtime;
+
+#[cfg(unix)]
+use tokio::sync::mpsc::Sender;
+
+/// Callback invoked by Rust when an outgoing IP packet is ready to write to iOS `NEPacketTunnelFlow`.
+/// `proto` is `AF_INET` (2) for IPv4 or `AF_INET6` (30 on Apple / 10 on Linux) for IPv6.
+pub type ByedpiPacketCallback =
+    extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize, proto: c_int);
 
 struct RunningInstance {
     runtime: Runtime,
     handle: EngineHandle,
+    #[cfg(unix)]
+    packet_tx: Option<Sender<Vec<u8>>>,
 }
 
 static INSTANCE: OnceLock<Mutex<Option<RunningInstance>>> = OnceLock::new();
@@ -51,7 +60,12 @@ fn start_proxy_internal(config_json: Option<&str>) -> i32 {
     };
 
     let handle = runtime.block_on(async move { start_engine(config) });
-    *guard = Some(RunningInstance { runtime, handle });
+    *guard = Some(RunningInstance {
+        runtime,
+        handle,
+        #[cfg(unix)]
+        packet_tx: None,
+    });
     0
 }
 
@@ -83,7 +97,73 @@ fn start_vpn_internal(tun_fd: i32, config_json: Option<&str>) -> i32 {
     };
 
     let handle = runtime.block_on(async move { byedpi_core::start_tun_vpn(tun_fd, config) });
-    *guard = Some(RunningInstance { runtime, handle });
+    *guard = Some(RunningInstance {
+        runtime,
+        handle,
+        packet_tx: None,
+    });
+    0
+}
+
+#[cfg(unix)]
+fn start_packet_bridge_internal(
+    config_json: Option<&str>,
+    write_cb: ByedpiPacketCallback,
+    ctx: *mut c_void,
+) -> i32 {
+    let config = match parse_config(config_json) {
+        Ok(c) => c,
+        Err(rc) => return rc,
+    };
+
+    let mut guard = match state().lock() {
+        Ok(g) => g,
+        Err(_) => return -2,
+    };
+    if guard.is_some() {
+        return 1;
+    }
+
+    // 1 worker thread keeps RAM well under Apple's 50 MB NetworkExtension Jetsam ceiling.
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(_) => return -2,
+    };
+
+    let ctx_addr = ctx as usize;
+    let callback = std::sync::Arc::new(move |pkt: &[u8]| {
+        if pkt.is_empty() {
+            return;
+        }
+        let version = pkt[0] >> 4;
+        // Apple Darwin AF_INET = 2, AF_INET6 = 30; Linux AF_INET6 = 10
+        let proto: c_int = if version == 6 {
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            {
+                30
+            }
+            #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+            {
+                10
+            }
+        } else {
+            2
+        };
+        write_cb(ctx_addr as *mut c_void, pkt.as_ptr(), pkt.len(), proto);
+    });
+
+    let (handle, tx) =
+        runtime.block_on(async move { byedpi_core::start_packet_channel_vpn(config, callback) });
+
+    *guard = Some(RunningInstance {
+        runtime,
+        handle,
+        packet_tx: Some(tx),
+    });
     0
 }
 
@@ -94,6 +174,8 @@ fn stop_internal() -> i32 {
     let Some(inst) = guard.take() else {
         return 1;
     };
+    #[cfg(unix)]
+    drop(inst.packet_tx);
     inst.handle.signal_shutdown();
     let _ = inst.runtime.block_on(inst.handle.stop());
     drop(inst.runtime);
@@ -110,7 +192,6 @@ fn stats_json_internal() -> Option<String> {
     serde_json::to_string(&inst.handle.stats()).ok()
 }
 
-#[allow(dead_code)]
 fn diagnostics_json_internal(config_json: Option<&str>) -> String {
     let cfg = parse_config(config_json).unwrap_or_default();
     let domains = vec![
@@ -130,7 +211,7 @@ fn diagnostics_json_internal(config_json: Option<&str>) -> String {
 }
 
 // -----------------------------------------------------------------------------
-// C ABI Exports
+// C ABI Exports (iOS Swift Bridging, Desktop FFI, C/C++)
 // -----------------------------------------------------------------------------
 
 #[unsafe(no_mangle)]
@@ -162,6 +243,53 @@ pub unsafe extern "C" fn byedpi_start_vpn(tun_fd: c_int, config_json: *const c_c
     start_vpn_internal(tun_fd as i32, cfg_str) as c_int
 }
 
+/// Starts the low-memory iOS `NEPacketTunnelProvider` packet-channel VPN engine.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn byedpi_ios_start(
+    config_json: *const c_char,
+    write_cb: Option<ByedpiPacketCallback>,
+    ctx: *mut c_void,
+) -> c_int {
+    let Some(cb) = write_cb else {
+        return -4;
+    };
+    let cfg_str = if config_json.is_null() {
+        None
+    } else {
+        let raw = unsafe { CStr::from_ptr(config_json) };
+        match raw.to_str() {
+            Ok(s) => Some(s),
+            Err(_) => return -1,
+        }
+    };
+    start_packet_bridge_internal(cfg_str, cb, ctx) as c_int
+}
+
+/// Pushes an incoming raw IP packet read from iOS `NEPacketTunnelFlow.readPackets` into Rust.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn byedpi_ios_push_packet(data: *const u8, len: usize) -> c_int {
+    if data.is_null() || len == 0 {
+        return -1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(data, len) };
+    let Ok(guard) = state().lock() else {
+        return -2;
+    };
+    let Some(inst) = guard.as_ref() else {
+        return -3;
+    };
+    let Some(tx) = inst.packet_tx.as_ref() else {
+        return -4;
+    };
+    if tx.try_send(slice.to_vec()).is_ok() {
+        0
+    } else {
+        1 // queue full (backpressure drop is safe for IP packets)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn byedpi_stop() -> c_int {
     stop_internal() as c_int
@@ -176,6 +304,20 @@ pub extern "C" fn byedpi_is_running() -> c_int {
 pub extern "C" fn byedpi_stats_json() -> *mut c_char {
     stats_json_internal()
         .and_then(|j| CString::new(j).ok())
+        .map(CString::into_raw)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn byedpi_diagnostics_json(config_json: *const c_char) -> *mut c_char {
+    let cfg_str = if config_json.is_null() {
+        None
+    } else {
+        let raw = unsafe { CStr::from_ptr(config_json) };
+        raw.to_str().ok()
+    };
+    let json = diagnostics_json_internal(cfg_str);
+    CString::new(json)
         .map(CString::into_raw)
         .unwrap_or(std::ptr::null_mut())
 }

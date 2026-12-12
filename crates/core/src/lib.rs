@@ -130,3 +130,53 @@ pub fn start_tun_vpn(tun_fd: std::os::fd::RawFd, config: Config) -> EngineHandle
         join_handle,
     }
 }
+
+/// Starts the low-memory packet-channel TUN VPN engine for iOS `NEPacketTunnelProvider`.
+/// Returns `(EngineHandle, packet_sender)` where Swift feeds IP packets from `packetFlow.readPackets`
+/// into `packet_sender` and receives outgoing IP packets via `on_outgoing`.
+#[cfg(unix)]
+pub fn start_packet_channel_vpn(
+    mut config: Config,
+    on_outgoing: Arc<dyn Fn(&[u8]) + Send + Sync>,
+) -> (EngineHandle, tokio::sync::mpsc::Sender<Vec<u8>>) {
+    // Keep per-connection stream buffers compact to stay far below iOS's 50 MB extension limit.
+    config.relay_buffer_size = config.relay_buffer_size.min(16 * 1024);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (in_tx, in_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
+    let stats = Arc::new(Stats::default());
+    let dns = Arc::new(DnsResolver::new(config.doh_provider.clone(), Arc::clone(&stats)));
+    let auto = Arc::new(AutoEngine::new(config.clone()));
+
+    let proxy = Arc::new(ProxyServer::new(
+        config.clone(),
+        Arc::clone(&dns),
+        Arc::clone(&auto),
+        Arc::clone(&stats),
+    ));
+
+    let stats_for_tun = Arc::clone(&stats);
+    let join_handle = tokio::spawn(async move {
+        tun_vpn::run_packet_channel_vpn(
+            in_rx,
+            on_outgoing,
+            config,
+            dns,
+            proxy,
+            stats_for_tun,
+            shutdown_rx,
+            true,
+        )
+        .await
+    });
+
+    (
+        EngineHandle {
+            shutdown_tx,
+            stats,
+            auto,
+            join_handle,
+        },
+        in_tx,
+    )
+}

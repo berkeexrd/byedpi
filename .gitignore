@@ -25,6 +25,13 @@ config.toml
 sysproxy_backup.json
 learned_domains.json
 
+# iOS / Xcode build outputs
+ios/ByeDPI.xcodeproj/
+ios/build/
+ios/Libs/
+*.ipa
+*.xcarchive
+
 # IDE / OS junk
 .vscode/
 .idea/

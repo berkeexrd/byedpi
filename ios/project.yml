@@ -1,0 +1,66 @@
+name: ByeDPI
+options:
+  bundleIdPrefix: com.byedpi
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    ENABLE_BITCODE: NO
+    DEAD_CODE_STRIPPING: YES
+    LIBRARY_SEARCH_PATHS:
+      - "$(inherited)"
+      - "$(PROJECT_DIR)/Libs"
+    HEADER_SEARCH_PATHS:
+      - "$(inherited)"
+      - "$(PROJECT_DIR)/../crates/ffi/include"
+    OTHER_LDFLAGS:
+      - "$(inherited)"
+      - "-lbyedpi_ffi"
+      - "-lresolv"
+      - "-framework Security"
+      - "-framework NetworkExtension"
+
+targets:
+  ByeDPI:
+    type: application
+    platform: iOS
+    sources:
+      - path: ByeDPI
+        excludes:
+          - "Info.plist"
+          - "ByeDPI.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.byedpi.ios
+        INFOPLIST_FILE: ByeDPI/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ByeDPI/ByeDPI.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: ByeDPI/ByeDPI-Bridging-Header.h
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+    dependencies:
+      - target: PacketTunnel
+        embed: true
+        codeSign: false
+
+  PacketTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: PacketTunnel
+        excludes:
+          - "Info.plist"
+          - "PacketTunnel.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.byedpi.ios.PacketTunnel
+        INFOPLIST_FILE: PacketTunnel/Info.plist
+        CODE_SIGN_ENTITLEMENTS: PacketTunnel/PacketTunnel.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: PacketTunnel/PacketTunnel-Bridging-Header.h
+        APPLICATION_EXTENSION_API_ONLY: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
