@@ -13,7 +13,10 @@ permissions:
 jobs:
   build-ios:
     name: iOS (.ipa)
-    runs-on: macos-15
+    runs-on: macos-latest
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -21,6 +24,8 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -44,6 +49,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Run unit & E2E tests
         run: cargo test --workspace
@@ -72,6 +79,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Run tests & build Linux release binaries
         run: |
@@ -102,6 +111,8 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build Android ARM64 Rust library
         run: |
