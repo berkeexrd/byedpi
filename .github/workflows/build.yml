@@ -138,3 +138,41 @@ jobs:
         with:
           name: ByeDPI-Android
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [ build-windows, build-linux, build-android, build-ios ]
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+
+      - name: Prepare clean release filenames
+        run: |
+          mkdir -p dist
+          cp release-artifacts/ByeDPI-Windows/byedpi-gui.exe dist/ByeDPI-Windows-GUI.exe
+          cp release-artifacts/ByeDPI-Windows/byedpi.exe dist/ByeDPI-Windows-CLI.exe
+          cp release-artifacts/ByeDPI-Linux/byedpi-gui dist/ByeDPI-Linux-GUI
+          cp release-artifacts/ByeDPI-Linux/byedpi dist/ByeDPI-Linux-CLI
+          cp release-artifacts/ByeDPI-Android/app-debug.apk dist/ByeDPI-Android.apk
+          cp release-artifacts/ByeDPI-iOS/ByeDPI-iOS.ipa dist/ByeDPI-iOS.ipa
+          ls -lh dist/
+
+      - name: Publish Release (direct 1-click downloads)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'latest' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/v') && format('ByeDPI {0}', github.ref_name) || 'ByeDPI Latest Build' }}
+          make_latest: true
+          body: |
+            ## ByeDPI Rust — Doğrudan İndirme
+
+            - **Windows (Masaüstü Uygulama):** `ByeDPI-Windows-GUI.exe` (çift tıklayıp çalıştırın)
+            - **Windows (CLI):** `ByeDPI-Windows-CLI.exe`
+            - **Android (Rootsuz VPN):** `ByeDPI-Android.apk`
+            - **iOS (iPhone/iPad):** `ByeDPI-iOS.ipa` *(AltStore / SideStore / TrollStore / Sideloadly ile kurun)*
+            - **Linux:** `ByeDPI-Linux-GUI` ve `ByeDPI-Linux-CLI`
+          files: dist/*

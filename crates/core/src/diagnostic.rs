@@ -50,10 +50,13 @@ pub async fn run_diagnostics(config: &Config, domains: &[String]) -> DiagnosticR
     let strategies = [
         DesyncStrategy::Direct,
         DesyncStrategy::TlsRecordSplitSni,
+        DesyncStrategy::TlsRecordOobSni,
+        DesyncStrategy::OobSni,
+        DesyncStrategy::TlsDualOobSni,
+        DesyncStrategy::TlsLegacyVerSplitSni,
+        DesyncStrategy::OobPos1,
         DesyncStrategy::TlsHeadAndSniSplit,
         DesyncStrategy::TlsChunkedSni,
-        DesyncStrategy::TcpByteSplit,
-        DesyncStrategy::TlsRecordPlusTcpSplit,
     ];
 
     for domain in domains {
@@ -165,7 +168,7 @@ async fn probe_once(
 
 fn pick_recommended_profile(results: &[DomainDiagnostic]) -> IspProfile {
     let mut split_sni_ok = 0usize;
-    let mut chunked_sni_ok = 0usize;
+    let mut oob_ok = 0usize;
     let mut direct_blocked = false;
 
     for r in results {
@@ -182,20 +185,24 @@ fn pick_recommended_profile(results: &[DomainDiagnostic]) -> IspProfile {
         {
             split_sni_ok += 1;
         }
-        if r.probes
-            .iter()
-            .any(|p| p.strategy == DesyncStrategy::TlsChunkedSni && p.success)
-        {
-            chunked_sni_ok += 1;
+        if r.probes.iter().any(|p| {
+            matches!(
+                p.strategy,
+                DesyncStrategy::OobSni
+                    | DesyncStrategy::TlsRecordOobSni
+                    | DesyncStrategy::TlsDualOobSni
+                    | DesyncStrategy::OobPos1
+            ) && p.success
+        }) {
+            oob_ok += 1;
         }
     }
 
     if !direct_blocked {
         return IspProfile::Auto;
     }
-    if split_sni_ok >= chunked_sni_ok && split_sni_ok > 0 {
-        IspProfile::Auto
-    } else if chunked_sni_ok > 0 {
+    // If standard TLS record split is blocked (classic Superonline stateful DPI) but OOB works -> Superonline!
+    if split_sni_ok == 0 && oob_ok > 0 {
         IspProfile::Superonline
     } else {
         IspProfile::Auto

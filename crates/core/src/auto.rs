@@ -8,6 +8,7 @@ use crate::config::{BypassMode, Config, DesyncStrategy};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -34,6 +35,9 @@ pub struct StrategyPlan {
 pub struct AutoEngine {
     config: Config,
     cache: DashMap<String, LearnedEntry>,
+    /// Session-wide fastest winning TLS bypass strategy learned live on the user's ISP
+    /// (e.g. promotes `OobSni`/`TlsRecordOobSni` automatically on Superonline without manual switching).
+    preferred_tls: RwLock<Option<DesyncStrategy>>,
 }
 
 impl AutoEngine {
@@ -41,7 +45,25 @@ impl AutoEngine {
         Self {
             config,
             cache: DashMap::new(),
+            preferred_tls: RwLock::new(None),
         }
+    }
+
+    fn adaptive_chain(&self) -> Vec<DesyncStrategy> {
+        let base = self.config.strategy_chain();
+        if let Ok(guard) = self.preferred_tls.read() {
+            if let Some(best) = *guard {
+                if base.first() != Some(&best) {
+                    let mut reordered = Vec::with_capacity(base.len() + 1);
+                    reordered.push(best);
+                    for s in base {
+                        push_unique(&mut reordered, s);
+                    }
+                    return reordered;
+                }
+            }
+        }
+        base
     }
 
     /// Computes the ordered list of strategies to attempt for `host`.
@@ -69,7 +91,7 @@ impl AutoEngine {
             };
         }
 
-        let chain = self.config.strategy_chain();
+        let chain = self.adaptive_chain();
 
         match self.config.mode {
             BypassMode::ListOnly => {
@@ -188,11 +210,17 @@ impl AutoEngine {
         }
     }
 
-    /// Records the strategy that produced a clean handshake/response for `host`.
+    /// Records the strategy that produced a clean handshake/response for `host` and promotes
+    /// winning non-direct TLS strategies as the session's preferred ISP strategy.
     pub fn record_success(&self, host: &str, strategy: DesyncStrategy) {
         let key = normalize_host(host);
         if key.is_empty() || self.config.is_exempt(&key) {
             return;
+        }
+        if !matches!(strategy, DesyncStrategy::Direct | DesyncStrategy::HttpCleanSplit) {
+            if let Ok(mut pref) = self.preferred_tls.write() {
+                *pref = Some(strategy);
+            }
         }
         self.cache
             .entry(key)

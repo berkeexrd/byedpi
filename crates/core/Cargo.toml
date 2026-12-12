@@ -22,7 +22,12 @@ directories.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
-windows-sys = { version = "0.59", features = ["Win32_Networking_WinInet", "Win32_System_Console", "Win32_Foundation"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Networking_WinInet",
+    "Win32_Networking_WinSock",
+    "Win32_System_Console",
+    "Win32_Foundation",
+] }
 
 [target.'cfg(unix)'.dependencies]
 netstack-smoltcp = "0.2.5"

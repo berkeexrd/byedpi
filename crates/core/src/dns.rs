@@ -4,15 +4,19 @@
 
 use crate::config::DohProvider;
 use crate::stats::Stats;
+use crate::tls::{parse_client_hello, split_tls_records};
 use dashmap::DashMap;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore};
+use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{watch, Notify};
 use tokio::time::timeout;
@@ -111,13 +115,31 @@ impl DnsResolver {
             return self.resolve_system(key).await;
         }
 
-        // Try primary DoH provider, then resilient fallbacks if ISP blocks one endpoint
+        // Try primary DoH provider, then resilient secondary/alternate IPs (defeats Superonline 1.1.1.1 blocks)
         let mut candidates = vec![self.provider.clone()];
         for fallback in [
             DohProvider::Cloudflare,
+            DohProvider::Custom {
+                ip: IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
+                port: 443,
+                host: "cloudflare-dns.com".into(),
+                path: "/dns-query".into(),
+            },
             DohProvider::Quad9,
-            DohProvider::Google,
+            DohProvider::Custom {
+                ip: IpAddr::V4(Ipv4Addr::new(149, 112, 112, 112)),
+                port: 443,
+                host: "dns.quad9.net".into(),
+                path: "/dns-query".into(),
+            },
             DohProvider::AdGuard,
+            DohProvider::Custom {
+                ip: IpAddr::V4(Ipv4Addr::new(94, 140, 15, 15)),
+                port: 443,
+                host: "dns.adguard-dns.com".into(),
+                path: "/dns-query".into(),
+            },
+            DohProvider::Google,
         ] {
             if !candidates.contains(&fallback) {
                 candidates.push(fallback);
@@ -161,10 +183,21 @@ impl DnsResolver {
     }
 
     /// Sends a raw RFC 1035 DNS wire packet over DoH and returns the raw RFC 1035 response.
-    /// Used both internally and by the optional local UDP DNS forwarder.
+    /// Used both internally and by the optional local UDP DNS forwarder / Android & iOS TUN VPN.
     pub async fn exchange_raw_doh(&self, raw_query: &[u8]) -> io::Result<Vec<u8>> {
         let mut candidates = vec![self.provider.clone()];
-        for fallback in [DohProvider::Cloudflare, DohProvider::Quad9, DohProvider::Google] {
+        for fallback in [
+            DohProvider::Cloudflare,
+            DohProvider::Custom {
+                ip: IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
+                port: 443,
+                host: "cloudflare-dns.com".into(),
+                path: "/dns-query".into(),
+            },
+            DohProvider::Quad9,
+            DohProvider::AdGuard,
+            DohProvider::Google,
+        ] {
             if !candidates.contains(&fallback) {
                 candidates.push(fallback);
             }
@@ -241,6 +274,31 @@ impl DnsResolver {
         path: &str,
         dns_wire: &[u8],
     ) -> io::Result<Vec<u8>> {
+        // Fast path: direct TLS DoH first; if ISP DPI blocks the DoH SNI (e.g. Superonline
+        // blocking cloudflare-dns.com), automatically retry with TLS-Record-Split DoH!
+        match self
+            .post_doh_wire_once(ip, port, sni, path, dns_wire, false)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(first_err) => {
+                debug!(ip = %ip, sni = %sni, error = %first_err, "Direct DoH failed; retrying with TLS-split DoH");
+                self.post_doh_wire_once(ip, port, sni, path, dns_wire, true)
+                    .await
+                    .map_err(|_| first_err)
+            }
+        }
+    }
+
+    async fn post_doh_wire_once(
+        &self,
+        ip: IpAddr,
+        port: u16,
+        sni: &str,
+        path: &str,
+        dns_wire: &[u8],
+        split_doh_tls: bool,
+    ) -> io::Result<Vec<u8>> {
         let fut = async {
             let tcp = TcpStream::connect(SocketAddr::new(ip, port)).await?;
             let _ = tcp.set_nodelay(true);
@@ -248,7 +306,6 @@ impl DnsResolver {
             let server_name = ServerName::try_from(sni.to_string()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidInput, format!("invalid DoH SNI: {sni}"))
             })?;
-            let mut tls = self.tls_connector.connect(server_name, tcp).await?;
 
             let req_header = format!(
                 "POST {path} HTTP/1.1\r\n\
@@ -259,12 +316,22 @@ impl DnsResolver {
                  Connection: close\r\n\r\n",
                 dns_wire.len()
             );
-            tls.write_all(req_header.as_bytes()).await?;
-            tls.write_all(dns_wire).await?;
-            tls.flush().await?;
 
             let mut raw = Vec::with_capacity(1024);
-            tls.read_to_end(&mut raw).await?;
+            if split_doh_tls {
+                let wrapped = TlsSplitFirstWriteStream::new(tcp);
+                let mut tls = self.tls_connector.connect(server_name, wrapped).await?;
+                tls.write_all(req_header.as_bytes()).await?;
+                tls.write_all(dns_wire).await?;
+                tls.flush().await?;
+                tls.read_to_end(&mut raw).await?;
+            } else {
+                let mut tls = self.tls_connector.connect(server_name, tcp).await?;
+                tls.write_all(req_header.as_bytes()).await?;
+                tls.write_all(dns_wire).await?;
+                tls.flush().await?;
+                tls.read_to_end(&mut raw).await?;
+            }
 
             extract_http_body(&raw)
         };
@@ -272,6 +339,112 @@ impl DnsResolver {
         timeout(DOH_TIMEOUT, fut)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DoH query timed out"))?
+    }
+}
+
+/// Wraps a `TcpStream` so that the very first TLS `ClientHello` write (from `tokio-rustls`
+/// connecting to a DoH server) is split into 2 RFC-compliant TLSPlaintext records across the
+/// SNI midpoint. Defeats ISP DPI that blocks `cloudflare-dns.com` / `dns.google` DoH handshakes.
+struct TlsSplitFirstWriteStream {
+    inner: TcpStream,
+    did_first_write: bool,
+    pending_chunks: VecDeque<Vec<u8>>,
+}
+
+impl TlsSplitFirstWriteStream {
+    fn new(inner: TcpStream) -> Self {
+        Self {
+            inner,
+            did_first_write: false,
+            pending_chunks: VecDeque::new(),
+        }
+    }
+
+    fn flush_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while let Some(front) = self.pending_chunks.front_mut() {
+            match Pin::new(&mut self.inner).poll_write(cx, front) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "DoH split write returned 0",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    if n >= front.len() {
+                        self.pending_chunks.pop_front();
+                    } else {
+                        front.drain(..n);
+                    }
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for TlsSplitFirstWriteStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TlsSplitFirstWriteStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if !self.pending_chunks.is_empty() {
+            match self.flush_pending(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
+
+        if !self.did_first_write {
+            self.did_first_write = true;
+            if let Some(info) = parse_client_hello(buf) {
+                let cut = if let Some((s, e)) = info.sni_range {
+                    s + (e - s) / 2
+                } else {
+                    5 + (info.record_total_len.saturating_sub(5) / 2)
+                };
+                let recs = split_tls_records(buf, &[cut]);
+                if recs.len() >= 2 {
+                    for r in recs {
+                        self.pending_chunks.push_back(r);
+                    }
+                    // Attempt immediate write of the first split record
+                    let _ = self.flush_pending(cx);
+                    return Poll::Ready(Ok(buf.len()));
+                }
+            }
+        }
+
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.flush_pending(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.flush_pending(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+        }
     }
 }
 

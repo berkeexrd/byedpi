@@ -62,6 +62,19 @@ pub enum DesyncStrategy {
     TlsRecordSplitSni,
     /// Splits TLS ClientHello into 3 RFC-compliant TLS records: tiny 2-byte lead record + SNI split.
     TlsHeadAndSniSplit,
+    /// Injects a 1-byte TCP Out-Of-Band (`MSG_OOB`) urgent marker right inside the SNI hostname
+    /// (defeats stateful DPI reassembly such as Turkcell Superonline; standard TLS servers ignore OOB).
+    OobSni,
+    /// Combines TLS record split at SNI with a 1-byte TCP `MSG_OOB` marker (for strict Superonline DPI).
+    TlsRecordOobSni,
+    /// 3-part TLS record split (2-byte lead + SNI split) with TCP `MSG_OOB` on the SNI boundary
+    /// (defeats DPI boxes inspecting both Record #1 headers and TCP stream reassembly).
+    TlsDualOobSni,
+    /// Splits ClientHello into 2 RFC-valid TLS records at SNI using legacy record header `0x03 0x00`
+    /// (ignored by TLS 1.2/1.3 transcript hash, evades strict `16 03 01` DPI signatures).
+    TlsLegacyVerSplitSni,
+    /// Injects a 1-byte TCP `MSG_OOB` urgent byte right after the first ClientHello byte (`-o 1`).
+    OobPos1,
     /// Splits the SNI across multiple small (2-byte) RFC-compliant TLSPlaintext records with 1ms pacing.
     TlsChunkedSni,
     /// Splits the raw TCP stream at byte 1, SNI start+1, and SNI midpoint with TCP_NODELAY and 2ms pacing.
@@ -78,6 +91,11 @@ impl std::fmt::Display for DesyncStrategy {
             Self::Direct => "direct",
             Self::TlsRecordSplitSni => "tls-record-split-sni",
             Self::TlsHeadAndSniSplit => "tls-head-and-sni-split",
+            Self::OobSni => "oob-sni",
+            Self::TlsRecordOobSni => "tls-record-oob-sni",
+            Self::TlsDualOobSni => "tls-dual-oob-sni",
+            Self::TlsLegacyVerSplitSni => "tls-legacy-ver-split-sni",
+            Self::OobPos1 => "oob-pos1",
             Self::TlsChunkedSni => "tls-chunked-sni",
             Self::TcpByteSplit => "tcp-byte-split",
             Self::TlsRecordPlusTcpSplit => "tls-record-plus-tcp-split",
@@ -196,10 +214,10 @@ impl Default for Config {
             mode: BypassMode::SmartAuto,
             doh_provider: DohProvider::Cloudflare,
             block_quic: true,
-            probe_timeout_ms: 1800,
+            probe_timeout_ms: 1200,
             connect_timeout_ms: 5000,
             domain_cache_ttl_secs: 3600,
-            relay_buffer_size: 64 * 1024,
+            relay_buffer_size: 128 * 1024,
             force_bypass_domains: default_tr_known_blocked(),
             exempt_domains: default_exempt_domains(),
             auto_system_proxy: true,
@@ -215,33 +233,44 @@ impl Config {
         match self.profile {
             IspProfile::Auto => vec![
                 DesyncStrategy::TlsRecordSplitSni,
+                DesyncStrategy::TlsRecordOobSni,
+                DesyncStrategy::OobSni,
+                DesyncStrategy::TlsDualOobSni,
+                DesyncStrategy::TlsLegacyVerSplitSni,
                 DesyncStrategy::TlsHeadAndSniSplit,
+                DesyncStrategy::OobPos1,
                 DesyncStrategy::TlsChunkedSni,
-                DesyncStrategy::TlsRecordPlusTcpSplit,
-                DesyncStrategy::TcpByteSplit,
             ],
             IspProfile::TurkTelekom => vec![
                 DesyncStrategy::TlsRecordSplitSni,
+                DesyncStrategy::TlsRecordOobSni,
                 DesyncStrategy::TlsHeadAndSniSplit,
-                DesyncStrategy::TlsChunkedSni,
-                DesyncStrategy::TlsRecordPlusTcpSplit,
+                DesyncStrategy::TlsLegacyVerSplitSni,
+                DesyncStrategy::OobSni,
             ],
             IspProfile::Superonline => vec![
+                DesyncStrategy::TlsRecordOobSni,
+                DesyncStrategy::OobSni,
+                DesyncStrategy::TlsDualOobSni,
+                DesyncStrategy::OobPos1,
+                DesyncStrategy::TlsLegacyVerSplitSni,
                 DesyncStrategy::TlsHeadAndSniSplit,
                 DesyncStrategy::TlsChunkedSni,
-                DesyncStrategy::TlsRecordPlusTcpSplit,
                 DesyncStrategy::TlsRecordSplitSni,
             ],
             IspProfile::TurkNet => vec![
                 DesyncStrategy::TlsRecordSplitSni,
+                DesyncStrategy::TlsRecordOobSni,
                 DesyncStrategy::TlsHeadAndSniSplit,
-                DesyncStrategy::TlsChunkedSni,
+                DesyncStrategy::OobSni,
             ],
             IspProfile::Kablonet | IspProfile::Vodafone => vec![
                 DesyncStrategy::TlsRecordSplitSni,
+                DesyncStrategy::TlsRecordOobSni,
+                DesyncStrategy::OobSni,
+                DesyncStrategy::TlsDualOobSni,
+                DesyncStrategy::TlsLegacyVerSplitSni,
                 DesyncStrategy::TlsHeadAndSniSplit,
-                DesyncStrategy::TlsChunkedSni,
-                DesyncStrategy::TlsRecordPlusTcpSplit,
             ],
             IspProfile::Safe => vec![
                 DesyncStrategy::TlsRecordSplitSni,

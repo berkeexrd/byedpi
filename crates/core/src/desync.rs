@@ -47,6 +47,21 @@ pub async fn write_with_strategy(
         DesyncStrategy::TlsHeadAndSniSplit => {
             write_tls_head_and_sni_split(stream, first_packet).await?;
         }
+        DesyncStrategy::OobSni => {
+            write_oob_sni(stream, first_packet).await?;
+        }
+        DesyncStrategy::TlsRecordOobSni => {
+            write_tls_record_oob_sni(stream, first_packet).await?;
+        }
+        DesyncStrategy::TlsDualOobSni => {
+            write_tls_dual_oob_sni(stream, first_packet).await?;
+        }
+        DesyncStrategy::TlsLegacyVerSplitSni => {
+            write_tls_legacy_ver_split_sni(stream, first_packet).await?;
+        }
+        DesyncStrategy::OobPos1 => {
+            write_oob_pos1(stream, first_packet).await?;
+        }
         DesyncStrategy::TlsChunkedSni => {
             write_tls_chunked_sni(stream, first_packet).await?;
         }
@@ -248,4 +263,208 @@ async fn write_chunks(
         stream.flush().await?;
     }
     Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Cross-platform TCP Out-Of-Band (`MSG_OOB`) Desync — beats stateful Superonline DPI
+// -----------------------------------------------------------------------------
+
+/// Splits the ClientHello at the SNI midpoint and injects a 1-byte TCP Out-Of-Band (`MSG_OOB`)
+/// urgent marker in between. Stateful DPI boxes that ignore the TCP URG pointer concatenate the
+/// urgent byte into the SNI and fail to match; standard TLS servers (`SO_OOBINLINE = 0`) discard
+/// the urgent byte and receive the intact ClientHello.
+async fn write_oob_sni(stream: &mut TcpStream, buf: &[u8]) -> io::Result<()> {
+    let split = find_sni_or_host_split(buf, true);
+    if split == 0 || split >= buf.len() {
+        stream.write_all(buf).await?;
+        return stream.flush().await;
+    }
+
+    // Send first half + 1 OOB byte as urgent data in its own segment, then second half
+    let mut part1_with_oob = Vec::with_capacity(split + 1);
+    part1_with_oob.extend_from_slice(&buf[..split]);
+    part1_with_oob.push(b'a'); // Urgent byte (last byte of MSG_OOB send is the TCP URG byte)
+
+    send_oob_chunk(stream, &part1_with_oob).await?;
+    sleep(Duration::from_millis(2)).await;
+    stream.write_all(&buf[split..]).await?;
+    stream.flush().await
+}
+
+/// Combines RFC-compliant TLS record splitting at the SNI midpoint WITH a 1-byte TCP `MSG_OOB`
+/// urgent marker on the end of TLS Record 1 (for aggressive Superonline/Huawei DPI nodes).
+async fn write_tls_record_oob_sni(stream: &mut TcpStream, buf: &[u8]) -> io::Result<()> {
+    if let Some(info) = parse_client_hello(buf) {
+        let split_offset = if let Some((start, end)) = info.sni_range {
+            start + (end - start) / 2
+        } else {
+            5 + (info.record_total_len.saturating_sub(5) / 2)
+        };
+        let records = split_tls_records(buf, &[split_offset]);
+        if let Some((first, rest)) = records.split_first() {
+            let mut rec1_oob = Vec::with_capacity(first.len() + 1);
+            rec1_oob.extend_from_slice(first);
+            rec1_oob.push(b'a');
+            send_oob_chunk(stream, &rec1_oob).await?;
+            for rec in rest {
+                sleep(Duration::from_millis(2)).await;
+                stream.write_all(rec).await?;
+                stream.flush().await?;
+            }
+            return Ok(());
+        }
+    }
+    write_oob_sni(stream, buf).await
+}
+
+/// Combines a 3-part TLS record split (tiny 2-byte lead record + SNI split) WITH a 1-byte
+/// TCP `MSG_OOB` urgent marker right on the SNI split boundary. Defeats DPI appliances that
+/// inspect both Record #1 framing and TCP-reassembled streams (e.g. strict Superonline nodes).
+async fn write_tls_dual_oob_sni(stream: &mut TcpStream, buf: &[u8]) -> io::Result<()> {
+    if let Some(info) = parse_client_hello(buf) {
+        let sni_cut = if let Some((start, end)) = info.sni_range {
+            if start + 1 < end {
+                start + 1
+            } else {
+                start + (end - start) / 2
+            }
+        } else {
+            5 + (info.record_total_len.saturating_sub(5) / 2)
+        };
+        let records = split_tls_records(buf, &[7, sni_cut]);
+        if records.len() >= 3 {
+            // Record 1: tiny 2-byte handshake header record
+            stream.write_all(&records[0]).await?;
+            stream.flush().await?;
+            sleep(Duration::from_millis(1)).await;
+
+            // Record 2 (ends inside SNI): append 1 TCP MSG_OOB urgent byte
+            let mut rec2_oob = Vec::with_capacity(records[1].len() + 1);
+            rec2_oob.extend_from_slice(&records[1]);
+            rec2_oob.push(b'a');
+            send_oob_chunk(stream, &rec2_oob).await?;
+
+            // Record 3+: remaining SNI + extensions
+            for rec in &records[2..] {
+                sleep(Duration::from_millis(2)).await;
+                stream.write_all(rec).await?;
+                stream.flush().await?;
+            }
+            return Ok(());
+        }
+    }
+    write_tls_record_oob_sni(stream, buf).await
+}
+
+/// Splits ClientHello into 2 RFC-compliant TLSPlaintext records right at SNI midpoint while
+/// rewriting the TLSPlaintext legacy record version header to `0x03 0x00` (SSL 3.0 record header).
+/// Per RFC 5246 §6.2.1 & RFC 8446 §5.1, the record-layer version is excluded from the TLS
+/// handshake transcript hash and ignored by modern TLS 1.2/1.3 servers, while evading DPI
+/// signatures that strictly match `16 03 01` / `16 03 03`.
+async fn write_tls_legacy_ver_split_sni(stream: &mut TcpStream, buf: &[u8]) -> io::Result<()> {
+    if let Some(info) = parse_client_hello(buf) {
+        let split_offset = if let Some((start, end)) = info.sni_range {
+            start + (end - start) / 2
+        } else {
+            5 + (info.record_total_len.saturating_sub(5) / 2)
+        };
+        let mut records = split_tls_records(buf, &[split_offset]);
+        for rec in &mut records {
+            if rec.len() >= 5 && rec[0] == 0x16 && rec[1] == 0x03 {
+                rec[2] = 0x00; // Legacy record version 0x03 0x00
+            }
+        }
+        return write_chunks(stream, &records, Duration::from_millis(1)).await;
+    }
+    write_tls_record_split_sni(stream, buf, Duration::from_millis(1)).await
+}
+
+/// Sends byte 0 of ClientHello + 1 TCP `MSG_OOB` urgent byte (`ciadpi -o 1` equivalent),
+/// then flushes the remainder of the ClientHello.
+async fn write_oob_pos1(stream: &mut TcpStream, buf: &[u8]) -> io::Result<()> {
+    if buf.len() <= 2 {
+        stream.write_all(buf).await?;
+        return stream.flush().await;
+    }
+    let head = [buf[0], b'a'];
+    send_oob_chunk(stream, &head).await?;
+    sleep(Duration::from_millis(2)).await;
+    stream.write_all(&buf[1..]).await?;
+    stream.flush().await
+}
+
+fn find_sni_or_host_split(buf: &[u8], prefer_start_plus_one: bool) -> usize {
+    if let Some(info) = parse_client_hello(buf) {
+        if let Some((start, end)) = info.sni_range {
+            let target = if prefer_start_plus_one && start + 1 < end {
+                start + 1
+            } else {
+                start + (end - start) / 2
+            };
+            return target;
+        }
+        return 5 + (info.record_total_len.saturating_sub(5) / 2);
+    }
+    if let Some(http_info) = parse_http_host(buf) {
+        let (start, end) = http_info.host_value_range;
+        return start + (end - start) / 2;
+    }
+    buf.len() / 2
+}
+
+/// Sends `chunk` with the OS `MSG_OOB` flag so the final byte of `chunk` is marked as TCP Urgent.
+/// Uses `tokio::io::Interest::WRITABLE` cleanly without blocking the async runtime.
+async fn send_oob_chunk(stream: &TcpStream, chunk: &[u8]) -> io::Result<()> {
+    let mut offset = 0usize;
+    while offset < chunk.len() {
+        stream.writable().await?;
+        let slice = &chunk[offset..];
+        let res = stream.try_io(tokio::io::Interest::WRITABLE, || raw_send_oob(stream, slice));
+        match res {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "MSG_OOB send wrote 0 bytes",
+                ));
+            }
+            Ok(n) => offset += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn raw_send_oob(stream: &TcpStream, data: &[u8]) -> io::Result<usize> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{send, MSG_OOB, SOCKET, SOCKET_ERROR};
+
+    let sock = stream.as_raw_socket() as SOCKET;
+    let n = unsafe { send(sock, data.as_ptr(), data.len() as i32, MSG_OOB) };
+    if n == SOCKET_ERROR {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
+}
+
+#[cfg(unix)]
+fn raw_send_oob(stream: &TcpStream, data: &[u8]) -> io::Result<usize> {
+    use std::os::fd::AsRawFd;
+
+    let fd = stream.as_raw_fd();
+    let n = unsafe {
+        libc::send(
+            fd,
+            data.as_ptr() as *const libc::c_void,
+            data.len(),
+            libc::MSG_OOB,
+        )
+    };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(n as usize)
+    }
 }
